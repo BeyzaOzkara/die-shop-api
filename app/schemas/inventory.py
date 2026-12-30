@@ -157,7 +157,7 @@ class StockItemCreate(BaseModel):
     lot_id: Optional[int] = None
     parent_id: Optional[int] = None
     location_id: Optional[int] = None
-    quantity: float
+    quantity: float = Field(gt=0, allow_inf_nan=False)
     attributes: Optional[dict] = None      # {"diameter_mm": 120, "length_mm": 500, "alloy": "1.2344"}
 
 class StockItemRead(BaseModel):
@@ -245,8 +245,9 @@ class CutSteelRequest(BaseModel):
     parent_stock_item_id: int = Field(
         ..., description="ID of the source StockItem to cut from"
     )
+    kerf_mm: float = Field(default=0, ge=0, allow_inf_nan=False)
     cut_quantity: float = Field(
-        ..., gt=0, description="Amount to cut, in the parent's UOM (e.g., mm for length)"
+        ..., gt=0, allow_inf_nan=False, description="Amount to cut, in the parent's UOM (e.g., mm for length)"
     )
     child_attributes: dict = Field(
         default_factory=dict,

@@ -301,7 +301,7 @@ class LotForSawRead(BaseModel):
     id: int
     certificate_number: Optional[str] = None
     supplier: Optional[str] = None
-    length_mm: Optional[int] = None
+    length_mm: Optional[float] = None
     gross_weight_kg: Optional[float] = None
     remaining_kg: float
     received_date: Optional[datetime] = None
@@ -1079,6 +1079,8 @@ def list_available_lots_for_operation(operation_id: int, db: Session = Depends(g
 
 class CompleteSawRequest(BaseModel):
     lot_id: int
+    length_mm: float
+    kerf_mm: float = 0
     quantity_kg: float
     note: Optional[str] = None
 
@@ -1095,7 +1097,9 @@ def complete_saw_operation(operation_id: int, payload: CompleteSawRequest, db: S
                 .joinedload(WorkOrder.stock_item),
             joinedload(WorkOrderOperation.operation_type),
         )
-        .get(operation_id)
+        .filter(WorkOrderOperation.id == operation_id)
+        .with_for_update(of=WorkOrderOperation)
+        .first()
     )
 
     if not op:
@@ -1130,12 +1134,10 @@ def complete_saw_operation(operation_id: int, payload: CompleteSawRequest, db: S
     elif wo.pre_machining_order_number and wo.stock_item:
         child_attrs = wo.stock_item.attributes or {}
         
-    # Set the planned cut length into child attributes if it exists on PM order
-    child_attrs = dict(child_attrs)
-    if wo.pre_machining_order_number and wo.planned_cut_length_mm is not None:
-        child_attrs["length_mm"] = float(wo.planned_cut_length_mm)
+    child_attrs = dict(child_attrs, length_mm=payload.length_mm)
+    for key in ("initial_length_mm", "boy_mm", "boy", "length"):
+        child_attrs.pop(key, None)
         
-    import decimal
     import decimal
     for k, v in child_attrs.items():
         if isinstance(v, decimal.Decimal):
@@ -1151,16 +1153,19 @@ def complete_saw_operation(operation_id: int, payload: CompleteSawRequest, db: S
     cut_req = CutSteelRequest(
         parent_stock_item_id=payload.lot_id,  # payload.lot_id holds the selected StockItem.id from available-lots
         cut_quantity=payload.quantity_kg,
+        kerf_mm=payload.kerf_mm,
         child_attributes=child_attrs,
         work_order_id=wo.id,
         notes=payload.note
     )
     
     try:
-        res = cut_steel_generate_wip(db, cut_req)
+        res = cut_steel_generate_wip(db, cut_req, commit=False)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    wo.actual_cut_length_mm = payload.length_mm
+    wo.actual_cut_weight_kg = payload.quantity_kg
     # Set WorkOrder properties
     wo.actual_consumption_kg = (float(wo.actual_consumption_kg) if wo.actual_consumption_kg else 0) + payload.quantity_kg
     if res.parent.lot_id:

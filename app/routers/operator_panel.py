@@ -84,6 +84,7 @@ class StopOperationRequest(BaseModel):
     next_status: OperationStatus  # Completed, Paused, Cancelled
     notes: Optional[str] = None
     actual_cut_length_mm: Optional[float] = None
+    kerf_mm: float = 0
     actual_cut_weight_kg: Optional[float] = None
 
 
@@ -151,7 +152,8 @@ def handle_operation_completion(
     db: Session,
     op: WorkOrderOperation,
     actual_cut_length_mm: Optional[float] = None,
-    actual_cut_weight_kg: Optional[float] = None
+    actual_cut_weight_kg: Optional[float] = None,
+    kerf_mm: float = 0,
 ):
     """
     Handles special logic when an operation completes.
@@ -170,7 +172,7 @@ def handle_operation_completion(
                     detail="Kesim (Testere) operasyonu tamamlanırken tüketilen ağırlık bilinmelidir."
                 )
             
-            length_to_cut = actual_cut_length_mm or wo.planned_cut_length_mm
+            length_to_cut = actual_cut_length_mm if actual_cut_length_mm is not None else wo.planned_cut_length_mm
             
             from ..services.inventory_service import cut_steel_generate_wip
             from ..schemas.inventory import CutSteelRequest
@@ -191,13 +193,16 @@ def handle_operation_completion(
             # Generate child WIP block
             cut_req = CutSteelRequest(
                 parent_stock_item_id=source_item.id,
+                kerf_mm=kerf_mm,
                 cut_quantity=weight_to_cut, # Deduct weight from parent
                 child_attributes=child_attrs,
                 work_order_id=wo.id,
                 location_id=source_item.location_id
             )
             
-            res = cut_steel_generate_wip(db, cut_req)
+            res = cut_steel_generate_wip(db, cut_req, commit=False)
+            wo.actual_cut_length_mm = length_to_cut
+            wo.actual_cut_weight_kg = weight_to_cut
             new_wip = res.child
             
             # Update PM order fields
@@ -439,7 +444,7 @@ def stop_operation(
         handle_operation_completion(
             db, op,
             actual_cut_length_mm=payload.actual_cut_length_mm,
-            actual_cut_weight_kg=payload.actual_cut_weight_kg
+            kerf_mm=payload.kerf_mm, actual_cut_weight_kg=payload.actual_cut_weight_kg
         )
         
         # Check and complete work order if this was the last operation
@@ -651,6 +656,7 @@ class SimpleOperatorActionRequest(BaseModel):
     reason_code: Optional[str] = None
     notes: Optional[str] = None
     actual_cut_length_mm: Optional[float] = None
+    kerf_mm: float = 0
     actual_cut_weight_kg: Optional[float] = None
 
 
@@ -846,7 +852,7 @@ def complete_operation(
     handle_operation_completion(
         db, op,
         actual_cut_length_mm=payload.actual_cut_length_mm,
-        actual_cut_weight_kg=payload.actual_cut_weight_kg
+        kerf_mm=payload.kerf_mm, actual_cut_weight_kg=payload.actual_cut_weight_kg
     )
 
     # Check and complete work order if this was the last operation

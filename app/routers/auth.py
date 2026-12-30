@@ -1,5 +1,5 @@
 # app/routers/auth.py
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -84,8 +84,41 @@ class SignupResponse(TokenResponse):
     generated_username: str
 
 
+def check_password_length(password: str):
+    if len(password) < 6 or len(password.encode("utf-8")) > 72:
+        raise HTTPException(400, "Şifre en az 6 karakter ve en fazla 72 bayt olmalıdır.")
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@router.post("/change-password", status_code=204)
+def change_password(
+    payload: ChangePasswordRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    check_password_length(payload.new_password)
+    if not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(400, "Mevcut şifreniz yanlış.")
+    if verify_password(payload.new_password, user.password_hash):
+        raise HTTPException(400, "Yeni şifreniz mevcut şifrenizden farklı olmalıdır.")
+
+    # A concurrent password change must win over a stale verification.
+    updated = db.query(User).filter_by(
+        id=user.id, is_active=True, password_hash=user.password_hash
+    ).update({"password_hash": hash_password(payload.new_password)}, synchronize_session=False)
+    if updated != 1:
+        raise HTTPException(409, "Hesabınız değişti. Lütfen tekrar giriş yapın.")
+    db.commit()
+    return Response(status_code=204)
+
+
 @router.post("/signup", response_model=SignupResponse, status_code=201)
 def signup(payload: SignupRequest, db: Session = Depends(get_db)):
+    check_password_length(payload.password)
     username = generate_unique_username(db, payload.name, payload.surname)
 
     user = User(

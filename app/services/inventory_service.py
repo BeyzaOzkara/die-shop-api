@@ -14,7 +14,7 @@ DESIGN RULES:
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 from sqlalchemy.orm import Session, joinedload
@@ -50,9 +50,55 @@ def _to_decimal(value: float | int | Decimal) -> Decimal:
 # 1. CUT STEEL / GENERATE WIP — Deduction & Generation Pattern
 # ============================================================
 
+def measurement(value, label="Boy"):
+    try:
+        number = _to_decimal(value)
+        if number.is_finite() and 0 <= number < 10**10 and number == number.quantize(Decimal("0.0001")):
+            return number
+    except (ValueError, InvalidOperation):
+        pass
+    raise HTTPException(400, f"{label} sıfır veya pozitif olmalı ve en fazla dört ondalık basamak içermeli.")
+
+
+def stock_length(attrs):
+    for key in ("length_mm", "initial_length_mm", "boy_mm", "boy", "length"):
+        value = (attrs or {}).get(key)
+        if value not in (None, ""):
+            return measurement(value)
+    return None
+
+
+def length_snapshot(before, after):
+    return dict(length_before_mm=float(before) if before is not None else None,
+                length_after_mm=float(after) if after is not None else None)
+
+
+def deduct_length(db, parent, request, remaining_qty):
+    attrs = dict(parent.attributes or {})
+    before = stock_length(attrs)
+    piece = measurement(request.child_attributes.get("length_mm"), "Kesilen boy")
+    kerf = measurement(request.kerf_mm, "Kesim payı")
+    if not piece:
+        raise HTTPException(400, "Kesilen parça boyunu girin.")
+    if before is None or (not attrs.get("_length_verified") and db.query(StockTransaction.id).filter(
+        StockTransaction.stock_item_id == parent.id,
+        StockTransaction.transaction_type == TransactionType.PARTIAL_CONSUME
+    ).first()):
+        raise HTTPException(409, f"Stok #{parent.id} için önce Stok Düzelt ekranında kalan boyu ölçüp sayım ile doğrulayın.")
+    after = before - piece - kerf
+    if after < 0:
+        raise HTTPException(400, f"Kesilen boy ve kesim payı toplamı kalan {before} mm'yi aşıyor.")
+    if bool(after) != bool(remaining_qty):
+        raise HTTPException(400, "Tam tüketimde hem boy hem miktar sıfırlanmalı. Ölçüleri ve kesim payını kontrol edin.")
+    attrs.setdefault("initial_length_mm", float(before))
+    parent.attributes = dict(attrs, length_mm=float(after), _length_verified=True)
+    return dict(**length_snapshot(before, after), piece_mm=float(piece), kerf_mm=float(kerf))
+
+
 def cut_steel_generate_wip(
     db: Session,
     request: CutSteelRequest,
+    *, commit: bool = True,
 ) -> CutSteelResponse:
     """
     Cut a piece from a parent stock item, generating a new WIP child.
@@ -80,13 +126,14 @@ def cut_steel_generate_wip(
         HTTPException 404: Parent stock item not found.
         HTTPException 400: Validation failures (not active, not cuttable, insufficient qty).
     """
-    cut_qty = _to_decimal(request.cut_quantity)
+    cut_qty = measurement(request.cut_quantity, "Kesim miktarı")
 
     # --- 1. Load and validate parent ---
     parent = (
         db.query(StockItem)
         .options(joinedload(StockItem.category))
         .filter(StockItem.id == request.parent_stock_item_id)
+        .populate_existing().with_for_update(of=StockItem)
         .first()
     )
     if not parent:
@@ -130,6 +177,7 @@ def cut_steel_generate_wip(
         )
 
     # --- 4. Deduct from parent ---
+    dimensions = deduct_length(db, parent, request, parent_qty - cut_qty)
     parent.quantity = parent_qty - cut_qty
     if parent.quantity <= 0:
         parent.is_active = False
@@ -142,7 +190,7 @@ def cut_steel_generate_wip(
         parent_id=parent.id,
         location_id=request.location_id or parent.location_id,  # Default to parent's location
         quantity=cut_qty,
-        attributes=request.child_attributes or {},
+        attributes=dict(request.child_attributes, length_mm=dimensions["piece_mm"], _length_verified=True),
         is_active=True,
     )
     db.add(child)
@@ -155,6 +203,7 @@ def cut_steel_generate_wip(
         stock_item_id=parent.id,
         transaction_type=TransactionType.PARTIAL_CONSUME,
         quantity_change=-cut_qty,
+        meta_data=dimensions,
         quantity_after=parent.quantity,
         work_order_id=request.work_order_id,
         reference_item_id=child.id,
@@ -167,6 +216,7 @@ def cut_steel_generate_wip(
         stock_item_id=child.id,
         transaction_type=TransactionType.WIP_CREATED,
         quantity_change=cut_qty,
+        meta_data={"length_after_mm": dimensions["piece_mm"]},
         quantity_after=child.quantity,
         work_order_id=request.work_order_id,
         reference_item_id=parent.id,
@@ -174,9 +224,12 @@ def cut_steel_generate_wip(
     )
     db.add(txn_child)
 
-    # --- 7. Commit atomically ---
+    # Work order callers commit the cut together with operation completion.
     try:
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
     except Exception:
         db.rollback()
         raise

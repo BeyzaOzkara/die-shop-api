@@ -9,6 +9,8 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import or_, func, cast, String
 from pydantic import BaseModel, ConfigDict
 
+from ..deps import require_admin
+from ..services.inventory_service import measurement, stock_length, length_snapshot
 from ..config import settings
 from ..services.file_storage import save_uploaded_file
 from ..database import get_db
@@ -504,7 +506,13 @@ def get_material_profile_summaries(db: Session = Depends(get_db)):
 
 @router.post("/stock-items", response_model=StockItemRead, status_code=201)
 def create_stock_item(payload: StockItemCreate, db: Session = Depends(get_db)):
+    measurement(payload.quantity, "Miktar")
     item = StockItem(**payload.model_dump())
+    length = stock_length(item.attributes)
+    if length is not None:
+        if not length:
+            raise HTTPException(400, "Başlangıç boyu pozitif olmalı.")
+        item.attributes = dict(item.attributes, length_mm=float(length), _length_verified=True)
     
     db.add(item)
     db.flush()
@@ -515,6 +523,7 @@ def create_stock_item(payload: StockItemCreate, db: Session = Depends(get_db)):
         transaction_type=TransactionType.RECEIVE,
         quantity_change=item.quantity,
         quantity_after=item.quantity,
+        meta_data=length_snapshot(None, length),
         notes="Initial manual receipt"
     )
     db.add(tx)
@@ -556,6 +565,55 @@ def create_process_batch(payload: ProcessBatchCreate, db: Session = Depends(get_
 # =========================
 # StockTransactions
 # =========================
+
+class StockAdjustment(BaseModel):
+    expected_quantity: float
+    expected_length_mm: Optional[float]
+    quantity: float
+    length_mm: Optional[float]
+    reason: str
+    notes: str = ""
+    verify_length: bool = False
+
+
+@router.post("/stock-items/{item_id}/adjust", response_model=StockTransactionRead)
+def adjust_stock(item_id: int, payload: StockAdjustment, db: Session = Depends(get_db),
+                 user=Depends(require_admin)):
+    item = db.query(StockItem).filter(StockItem.id == item_id).with_for_update().first()
+    if not item:
+        raise HTTPException(404, "Stok bulunamadı.")
+    if item.item_type != ItemType.RAW_MATERIAL or (not item.is_active and item.quantity):
+        raise HTTPException(400, "Yalnızca hammadde stokları düzeltilebilir.")
+    before = stock_length(item.attributes)
+    if float(item.quantity) != payload.expected_quantity or (
+        float(before) if before is not None else None
+    ) != payload.expected_length_mm:
+        raise HTTPException(409, "Stok değişti. Listeyi yenileyip tekrar deneyin.")
+    qty = measurement(payload.quantity, "Miktar")
+    after = measurement(payload.length_mm) if payload.length_mm is not None else before
+    if after is not None and bool(qty) != bool(after):
+        raise HTTPException(400, "Boy ve miktar birlikte sıfırlanmalı.")
+    attrs = dict(item.attributes or {})
+    verify = payload.verify_length and after is not None and not attrs.get("_length_verified")
+    if not payload.reason.strip() or (item.quantity == qty and before == after and not verify):
+        raise HTTPException(400, "Düzeltme nedeni ve değişiklik gerekli.")
+    if after is not None and (before != after or verify):
+        if before is not None:
+            attrs.setdefault("initial_length_mm", float(before))
+        item.attributes = dict(attrs, length_mm=float(after), _length_verified=True)
+    tx = StockTransaction(
+        stock_item_id=item.id, transaction_type=TransactionType.ADJUSTMENT,
+        quantity_change=qty-item.quantity, quantity_after=qty, notes=payload.notes.strip(),
+        meta_data=dict(**length_snapshot(before, after), reason=payload.reason.strip(),
+                       user_id=user.id, username=user.username, quantity_before=float(item.quantity),
+                       length_verified=bool(verify)))
+    item.quantity = qty
+    item.is_active = qty > 0
+    db.add(tx)
+    db.commit()
+    db.refresh(tx)
+    return tx
+
 
 @router.get("/stock-transactions", response_model=List[StockTransactionRead])
 def list_stock_transactions(
