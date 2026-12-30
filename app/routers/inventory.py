@@ -399,7 +399,16 @@ def create_lot(
 # StockItems
 # =========================
 
-@router.get("/stock-items", response_model=List[StockItemRead])
+class DieAssignment(BaseModel):
+    die_number: str
+    component: str
+
+
+class ListedStockItem(StockItemRead):
+    die_assignments: list[DieAssignment] = []
+
+
+@router.get("/stock-items", response_model=List[ListedStockItem])
 def list_stock_items(
     item_type: Optional[str] = None,
     category_id: Optional[int] = None,
@@ -417,7 +426,20 @@ def list_stock_items(
     if category_id:
         query = query.filter(StockItem.category_id == category_id)
     if lot_id:
-        query = query.filter(StockItem.lot_id == lot_id)
+        query = query.filter(StockItem.lot_id == lot_id).options(
+            joinedload(StockItem.die_components).joinedload(DieComponent.die),
+            joinedload(StockItem.die_components).joinedload(DieComponent.component_type),
+        )
+        rows = []
+        for item in query.all():
+            row = ListedStockItem.model_validate(item)
+            if item.item_type == ItemType.WIP:
+                row.die_assignments = [
+                    DieAssignment(die_number=dc.die.die_number, component=dc.component_type.name)
+                    for dc in item.die_components if dc.die and dc.component_type
+                ]
+            rows.append(row)
+        return rows
         
     return query.all()
 

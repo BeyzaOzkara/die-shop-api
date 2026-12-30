@@ -98,6 +98,26 @@ class StockTests(unittest.TestCase):
         self.assertEqual(tx.quantity_change, 0)
         self.assertEqual(tx.meta_data["length_after_mm"], 1992.5)
 
+    def test_lot_items_include_current_die_assignment(self):
+        from datetime import datetime
+        from app.models import Die, DieComponent, ComponentType, DieType, Lot, Location, MaterialProfile, Supplier, File
+        from app.routers.inventory import list_stock_items
+
+        for model in (Die, DieComponent, ComponentType, DieType, Lot, Location, MaterialProfile, Supplier, File):
+            model.__table__.create(self.db.get_bind())
+        lot = Lot(lot_number="L1", receive_date=datetime.now())
+        self.item.lot = lot
+        wip = StockItem(item_type="WIP", quantity=10, category=self.item.category, lot=lot)
+        die = Die(die_number="D42", die_diameter_mm=100, total_package_length_mm=50,
+                  die_type_id=1, profile_no="P", figure_count=1, customer_name="Test", press_code="A")
+        self.db.add(DieComponent(stock_item=wip, die=die, package_length_mm=50,
+                                 theoretical_consumption_kg=10, component_type=ComponentType(code="M", name="Matris")))
+        self.db.commit()
+        rows = {row.id: row for row in list_stock_items(lot_id=lot.id, db=self.db)}
+        self.assertEqual(rows[self.item.id].die_assignments, [])
+        assignment, = rows[wip.id].die_assignments
+        self.assertEqual((assignment.die_number, assignment.component), ("D42", "Matris"))
+
     def test_negative(self):
         with self.assertRaises(HTTPException):
             self.adjust(-1, 100)

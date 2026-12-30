@@ -370,7 +370,8 @@ def get_work_order(id: int, db: Session = Depends(get_db)):
         .options(
             joinedload(WorkOrder.die_component).joinedload(DieComponent.component_type),
             joinedload(WorkOrder.die_component).joinedload(DieComponent.stock_item),
-            joinedload(WorkOrder.lot).joinedload(Lot.stock_item),
+            joinedload(WorkOrder.lot),
+            joinedload(WorkOrder.stock_item),
             joinedload(WorkOrder.production_order).joinedload(ProductionOrder.die).options(                         # ✅ EKLE
                 joinedload(Die.die_type),
                 joinedload(Die.files),
